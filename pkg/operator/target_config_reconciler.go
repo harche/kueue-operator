@@ -20,6 +20,9 @@ import (
 	kueuev1 "github.com/openshift/kueue-operator/pkg/apis/kueueoperator/v1"
 	"github.com/openshift/kueue-operator/pkg/cert"
 	"github.com/openshift/kueue-operator/pkg/configmap"
+	"github.com/openshift/kueue-operator/pkg/featuregates"
+	"github.com/openshift/kueue-operator/pkg/proposal"
+	"github.com/openshift/kueue-operator/pkg/readiness"
 	applyconfigurationkueueoperatorv1 "github.com/openshift/kueue-operator/pkg/generated/applyconfiguration/kueueoperator/v1"
 	kueueconfigclient "github.com/openshift/kueue-operator/pkg/generated/clientset/versioned/typed/kueueoperator/v1"
 	operatorclientinformers "github.com/openshift/kueue-operator/pkg/generated/informers/externalversions/kueueoperator/v1"
@@ -103,6 +106,11 @@ type TargetConfigReconciler struct {
 	configInformer             dynamicinformer.DynamicSharedInformerFactory
 	isOpenShift                bool
 	draSupported               bool
+
+	// proposalCreator, when non-nil, handles creating LightspeedProposal CRs
+	// when operand upgrades are available or tuning recommendations are warranted.
+	// Initialized in NewTargetConfigReconciler when the LightspeedProposals feature gate is enabled.
+	proposalCreator *proposal.Creator
 }
 
 // computeSpecHash computes a SHA256 hash of the given object's spec.
@@ -159,6 +167,11 @@ func NewTargetConfigReconciler(
 		serviceMonitorSupport:      false,
 		apiRegistrationClient:      apiRegistrationClient,
 		openshiftConfigClient:      openshiftConfigClient,
+	}
+
+	if featuregates.LightspeedProposalsEnabled() {
+		c.proposalCreator = proposal.NewCreator(dynamicClient, proposal.DefaultConfig())
+		klog.Infof("LightspeedProposals feature gate enabled, proposal creator initialized")
 	}
 
 	_, err := operatorClientInformer.Informer().AddEventHandler(c.eventHandler(queueItem{kind: "kueue"}))
@@ -790,7 +803,14 @@ func (c *TargetConfigReconciler) sync(ctx context.Context, syncCtx factory.SyncC
 	}
 
 	conditions := c.buildOperatorConditions(deployment, dependencyCondition)
-	return c.updateKueueStatus(ctx, kueue, conditions, &deployment.Status.ReadyReplicas)
+	if err := c.updateKueueStatus(ctx, kueue, conditions, &deployment.Status.ReadyReplicas); err != nil {
+		return err
+	}
+
+	// Best-effort lightspeed proposals — never block reconciliation
+	c.maybeCreateLightspeedProposals(ctx, deployment)
+
+	return nil
 }
 
 func (c *TargetConfigReconciler) buildOperatorConditions(deployment *appsv1.Deployment, dependencyCondition *applyoperatorv1.OperatorConditionApplyConfiguration) []*applyoperatorv1.OperatorConditionApplyConfiguration {
@@ -2425,4 +2445,87 @@ func convertObj2Unstructured(k8sObj interface{}, u *unstructured.Unstructured) (
 	}
 	err = u.UnmarshalJSON(tmp)
 	return err
+}
+
+// maybeCreateLightspeedProposals runs readiness checks and creates LightspeedProposal CRs
+// for both upgrade safety and operational tuning. Errors are logged and swallowed —
+// this must never block the reconciliation flow.
+func (c *TargetConfigReconciler) maybeCreateLightspeedProposals(ctx context.Context, deployment *appsv1.Deployment) {
+	if c.proposalCreator == nil {
+		return
+	}
+
+	currentVersion := extractVersionFromImage(extractRunningImage(deployment))
+	targetVersion := extractVersionFromImage(c.kueueImage)
+
+	// Upgrade proposal: when target differs from current
+	if targetVersion != "" && currentVersion != "" && targetVersion != currentVersion {
+		output := readiness.RunAll(ctx, c.dynamicClient, currentVersion, targetVersion, readiness.UpgradeChecks())
+		if data, err := json.Marshal(output); err != nil {
+			klog.Warningf("Failed to marshal upgrade readiness output: %v", err)
+		} else {
+			klog.V(2).Infof("Upgrade readiness check completed (%d/%d ok, %.1fs)",
+				output.Meta.ChecksOK, output.Meta.TotalChecks, output.Meta.ElapsedSeconds)
+			c.proposalCreator.MaybeCreateUpgradeProposal(ctx, currentVersion, targetVersion, string(data))
+		}
+	}
+
+	// Tuning proposal: always eligible, subject to deduplication
+	operandVersion := currentVersion
+	if operandVersion == "" {
+		operandVersion = targetVersion
+	}
+	if operandVersion == "" {
+		operandVersion = "unknown"
+	}
+	output := readiness.RunAll(ctx, c.dynamicClient, operandVersion, "", readiness.TuningChecks())
+	if data, err := json.Marshal(output); err != nil {
+		klog.Warningf("Failed to marshal tuning readiness output: %v", err)
+	} else {
+		klog.V(2).Infof("Tuning readiness check completed (%d/%d ok, %.1fs)",
+			output.Meta.ChecksOK, output.Meta.TotalChecks, output.Meta.ElapsedSeconds)
+		c.proposalCreator.MaybeCreateTuningProposal(ctx, operandVersion, string(data))
+	}
+}
+
+// extractRunningImage returns the image of the first container in the deployment.
+func extractRunningImage(deployment *appsv1.Deployment) string {
+	if deployment == nil {
+		return ""
+	}
+	containers := deployment.Spec.Template.Spec.Containers
+	if len(containers) == 0 {
+		return ""
+	}
+	return containers[0].Image
+}
+
+// extractVersionFromImage parses a version tag from a container image reference.
+// e.g., "registry/repo:v1.4.0" -> "1.4.0", "registry/repo@sha256:..." -> ""
+func extractVersionFromImage(image string) string {
+	if image == "" {
+		return ""
+	}
+
+	// If image uses a digest, we can't extract a version
+	if strings.Contains(image, "@sha256:") {
+		return ""
+	}
+
+	// Split on ":" to get the tag
+	parts := strings.SplitN(image, ":", 2)
+	if len(parts) != 2 {
+		return ""
+	}
+
+	tag := parts[1]
+	// Strip leading "v" if present
+	tag = strings.TrimPrefix(tag, "v")
+
+	// Validate it looks like a version (contains at least one dot)
+	if !strings.Contains(tag, ".") {
+		return ""
+	}
+
+	return tag
 }

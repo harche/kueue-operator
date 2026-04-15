@@ -1,0 +1,110 @@
+---
+apiVersion: ols.openshift.io/v1alpha1
+kind: OlsAgent
+metadata:
+  name: kueue-tuning-advisor
+  namespace: openshift-lightspeed
+  annotations:
+    release.openshift.io/feature-gate: LightspeedProposals
+spec:
+  llm: smart
+  skills:
+    image: quay.io/openshift/kueue-lightspeed-skills:latest
+  systemPromptRef:
+    name: kueue-tuning-advisory-prompt
+  outputSchema:
+    description: >-
+      Include structured tuning recommendations for Kueue configuration.
+      You MUST include exactly one kueue_tuning_summary component.
+      Include one kueue_tuning_recommendation component for each
+      actionable recommendation.
+    type: array
+    minItems: 1
+    items:
+      oneOf:
+      - type: object
+        description: Overall tuning assessment summary.
+        properties:
+          type:
+            type: string
+            const: kueue_tuning_summary
+          overall_health:
+            type: string
+            enum: ["healthy", "needs_attention", "critical"]
+            description: >-
+              "healthy" when all queues are flowing well.
+              "needs_attention" when optimizations would help.
+              "critical" when workloads are severely impacted.
+          checks:
+            type: array
+            description: One entry per operational check from the input JSON.
+            items:
+              type: object
+              properties:
+                name:
+                  type: string
+                status:
+                  type: string
+                  enum: ["pass", "warn", "fail", "error"]
+                detail:
+                  type: string
+              required: ["name", "status"]
+          key_metrics:
+            type: object
+            properties:
+              total_cluster_queues:
+                type: integer
+              total_pending_workloads:
+                type: integer
+              total_admitted_workloads:
+                type: integer
+              max_wait_seconds:
+                type: number
+              flavors_over_80_pct:
+                type: integer
+        required: ["type", "overall_health", "checks"]
+      - type: object
+        description: A specific tuning recommendation with current and suggested config.
+        properties:
+          type:
+            type: string
+            const: kueue_tuning_recommendation
+          area:
+            type: string
+            enum: ["quota", "flavor", "cohort", "preemption", "admission_check", "workload_management"]
+            description: >-
+              Area of Kueue configuration this recommendation addresses.
+          severity:
+            type: string
+            enum: ["high", "medium", "low"]
+            description: >-
+              Impact level of this recommendation.
+          title:
+            type: string
+            description: >-
+              Short title, e.g. "Increase GPU quota for team-ml ClusterQueue"
+          detail:
+            type: string
+            description: >-
+              Detailed explanation of the issue and recommendation.
+          affected_resources:
+            type: array
+            items:
+              type: string
+            description: >-
+              Resources that would be modified, e.g. "ClusterQueue/team-ml-cq"
+          current_config:
+            type: string
+            description: >-
+              Current relevant configuration snippet or value.
+          recommended_config:
+            type: string
+            description: >-
+              Recommended configuration change, ideally as a YAML snippet
+              or oc command.
+          expected_impact:
+            type: string
+            description: >-
+              Expected improvement, e.g. "Reduce average wait time from
+              30m to under 5m for team-ml workloads"
+        required: ["type", "area", "severity", "title", "detail"]

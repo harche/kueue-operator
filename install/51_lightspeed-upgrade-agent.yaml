@@ -1,0 +1,100 @@
+---
+apiVersion: ols.openshift.io/v1alpha1
+kind: OlsAgent
+metadata:
+  name: kueue-upgrade-advisor
+  namespace: openshift-lightspeed
+  annotations:
+    release.openshift.io/feature-gate: LightspeedProposals
+spec:
+  llm: smart
+  skills:
+    image: quay.io/openshift/kueue-lightspeed-skills:latest
+  systemPromptRef:
+    name: kueue-upgrade-advisory-prompt
+  outputSchema:
+    description: >-
+      Include structured component data about Kueue upgrade readiness.
+      You MUST include exactly one kueue_readiness_summary component.
+      Include one kueue_finding component for each blocker or warning discovered.
+    type: array
+    minItems: 1
+    items:
+      oneOf:
+      - type: object
+        description: Overall Kueue upgrade readiness summary with per-check results.
+        properties:
+          type:
+            type: string
+            const: kueue_readiness_summary
+          decision:
+            type: string
+            enum: ["recommend", "caution", "block", "escalate"]
+            description: >-
+              "recommend" when all checks pass with no warnings.
+              "caution" when warnings exist but no blockers.
+              "block" when blockers must be resolved first.
+              "escalate" when data is insufficient for a confident assessment.
+          checks:
+            type: array
+            description: One entry per readiness check from the input JSON.
+            items:
+              type: object
+              properties:
+                name:
+                  type: string
+                  description: >-
+                    Human-readable check name, e.g. "Controller Health",
+                    "Webhook Health", "ClusterQueue Status"
+                status:
+                  type: string
+                  enum: ["pass", "warn", "fail", "error"]
+                  description: >-
+                    "pass" if no issues. "warn" if non-blocking concerns.
+                    "fail" if blockers found. "error" if the check itself
+                    could not complete.
+                detail:
+                  type: string
+                  description: >-
+                    Brief one-line summary, e.g. "Controller healthy, 0 restarts",
+                    "3 ClusterQueues stopped with pending workloads"
+              required: ["name", "status"]
+        required: ["type", "decision", "checks"]
+      - type: object
+        description: A specific blocker, warning, or informational finding.
+        properties:
+          type:
+            type: string
+            const: kueue_finding
+          severity:
+            type: string
+            enum: ["blocker", "warning", "info"]
+          check:
+            type: string
+            description: >-
+              Which readiness check surfaced this, e.g. "controller_health",
+              "webhook_health", "inflight_workloads"
+          detail:
+            type: string
+            description: >-
+              Clear description for a cluster administrator, e.g.
+              "Kueue controller manager has 7 restarts in the last hour"
+          affectedResources:
+            type: array
+            items:
+              type: string
+            description: >-
+              Affected resources in namespace/name format, e.g.
+              "openshift-kueue-operator/kueue-controller-manager".
+              Omit if not applicable.
+          prerequisite:
+            type: string
+            description: >-
+              Action to resolve this before upgrading, e.g. "Investigate
+              and resolve controller crash loop before proceeding"
+          verifyCommand:
+            type: string
+            description: >-
+              Command to verify the finding is resolved, e.g.
+              "oc get pods -n openshift-kueue-operator -l control-plane=controller-manager"
+        required: ["type", "severity", "check", "detail"]

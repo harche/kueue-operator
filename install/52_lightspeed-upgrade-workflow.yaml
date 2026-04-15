@@ -1,0 +1,15 @@
+---
+apiVersion: ols.openshift.io/v1alpha1
+kind: OlsWorkflow
+metadata:
+  name: kueue-upgrade-advisory
+  namespace: openshift-lightspeed
+  annotations:
+    release.openshift.io/feature-gate: LightspeedProposals
+spec:
+  analysis:
+    agent: kueue-upgrade-advisor
+  execution:
+    skip: true
+  verification:
+    skip: true
